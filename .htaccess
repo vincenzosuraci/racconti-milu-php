@@ -1,0 +1,10 @@
+# Blocca l'accesso via web al database SQLite (e ai file temporanei journal/wal/shm)
+<FilesMatch "\.sqlite(-journal|-wal|-shm)?$">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order allow,deny
+        Deny from all
+    </IfModule>
+</FilesMatch>
