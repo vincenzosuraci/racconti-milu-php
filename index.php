@@ -4,9 +4,18 @@
 // ==========================================
 session_start();
 
-// Credenziali di accesso (hardcoded)
-const LOGIN_USERNAME = 'admin';
-const LOGIN_PASSWORD = 'icarus78';
+// Credenziali di accesso: lette da config.php (escluso da git, vedi config.example.php).
+// La password è memorizzata come hash generato con password_hash().
+$configFile = __DIR__ . '/config.php';
+if (!is_file($configFile)) {
+    http_response_code(500);
+    exit('Configurazione mancante: copia config.example.php in config.php e imposta le credenziali.');
+}
+$config = require $configFile;
+if (empty($config['username']) || empty($config['password_hash'])) {
+    http_response_code(500);
+    exit('Configurazione non valida: username e password_hash sono obbligatori in config.php.');
+}
 
 // Logout
 if (isset($_GET['logout'])) {
@@ -18,7 +27,9 @@ if (isset($_GET['logout'])) {
 // Login
 $loginError = '';
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['username'], $_POST['password'])) {
-    if (hash_equals(LOGIN_USERNAME, $_POST['username']) && hash_equals(LOGIN_PASSWORD, $_POST['password'])) {
+    $userOk = hash_equals((string)$config['username'], (string)$_POST['username']);
+    $passOk = password_verify((string)$_POST['password'], (string)$config['password_hash']);
+    if ($userOk && $passOk) {
         $_SESSION['logged_in'] = true;
         header('Location: ' . strtok($_SERVER['REQUEST_URI'], '?'));
         exit;
@@ -80,6 +91,14 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS stories (
     rating INTEGER DEFAULT 0
 )");
 
+// Cronologia delle visualizzazioni: una riga per ogni apertura di un racconto (data/ora in UTC)
+$pdo->exec("CREATE TABLE IF NOT EXISTS story_views (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    hash TEXT NOT NULL,
+    viewed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S', 'now'))
+)");
+$pdo->exec("CREATE INDEX IF NOT EXISTS idx_story_views_hash ON story_views(hash, viewed_at)");
+
 // Converte una data testuale (es. "13 Settembre 2026" o "13/09/2026") in formato ISO "YYYY-MM-DD",
 // così l'ordinamento cronologico funziona con un semplice ORDER BY testuale.
 // Ritorna null se il formato non è riconosciuto (in tal caso il valore originale viene mantenuto).
@@ -139,16 +158,96 @@ function stripElementsByClass($html, $class) {
     return $result;
 }
 
-// Funzione helper per le richieste cURL
-function fetchHtml($url) {
-    $ch = curl_init($url);
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
-    curl_setopt($ch, CURLOPT_USERAGENT, 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
-    curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-    $html = curl_exec($ch);
-    curl_close($ch);
-    return $html;
+// Host da cui è consentito scaricare contenuti (protezione SSRF)
+const ALLOWED_HOSTS = ['raccontimilu.com', 'www.raccontimilu.com'];
+
+// Verifica che l'URL sia https, senza credenziali/porta e su un host consentito
+function isAllowedUrl($url) {
+    if (!is_string($url) || $url === '') return false;
+    $parts = parse_url($url);
+    if ($parts === false) return false;
+    if (strtolower($parts['scheme'] ?? '') !== 'https') return false;
+    if (isset($parts['user']) || isset($parts['pass']) || isset($parts['port'])) return false;
+    return in_array(strtolower($parts['host'] ?? ''), ALLOWED_HOSTS, true);
+}
+
+// Funzione helper per le richieste cURL.
+// I redirect vengono seguiti manualmente, validando ogni destinazione, così non si può essere
+// rimbalzati verso host interni o protocolli diversi da HTTPS.
+function fetchHtml($url, $maxRedirects = 5) {
+    for ($i = 0; $i <= $maxRedirects; $i++) {
+        if (!isAllowedUrl($url)) return false;
+
+        $ch = curl_init($url);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
+        curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+        curl_setopt($ch, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 30);
+        curl_setopt($ch, CURLOPT_USERAGENT, 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
+        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+        $html = curl_exec($ch);
+        $status = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        $redirect = curl_getinfo($ch, CURLINFO_REDIRECT_URL);
+        curl_close($ch);
+
+        if ($status >= 300 && $status < 400 && $redirect) {
+            $url = $redirect;
+            continue;
+        }
+        return $html;
+    }
+    return false;
+}
+
+// Ripulisce l'HTML di un racconto lasciando solo tag di formattazione innocui e nessun attributo
+// (protezione XSS: il contenuto proviene da un sito esterno con testi inviati dagli utenti).
+function sanitizeStoryHtml($html) {
+    if (trim($html ?? '') === '') return '';
+
+    $dom = new DOMDocument();
+    libxml_use_internal_errors(true);
+    $dom->loadHTML('<?xml encoding="UTF-8"><div id="__wrapper__">' . $html . '</div>', LIBXML_NONET);
+    libxml_clear_errors();
+
+    $wrapper = (new DOMXPath($dom))->query("//div[@id='__wrapper__']")->item(0);
+    return $wrapper ? sanitizeChildren($wrapper) : '';
+}
+
+function sanitizeChildren(DOMNode $node) {
+    // Tag mantenuti (senza attributi)
+    static $allowed = ['p', 'br', 'em', 'strong', 'i', 'b', 'u', 's', 'blockquote', 'ul', 'ol', 'li', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr'];
+    static $void = ['br', 'hr'];
+    // Tag rimossi insieme a tutto il loro contenuto
+    static $drop = ['script', 'style', 'iframe', 'frame', 'frameset', 'object', 'embed', 'applet', 'svg', 'math',
+                    'noscript', 'template', 'form', 'input', 'button', 'select', 'textarea', 'link', 'meta', 'base',
+                    'img', 'picture', 'video', 'audio', 'source', 'canvas', 'head', 'title'];
+
+    $out = '';
+    foreach ($node->childNodes as $child) {
+        if ($child->nodeType === XML_TEXT_NODE || $child->nodeType === XML_CDATA_SECTION_NODE) {
+            $out .= htmlspecialchars($child->nodeValue, ENT_QUOTES | ENT_SUBSTITUTE | ENT_HTML5, 'UTF-8');
+        } elseif ($child->nodeType === XML_ELEMENT_NODE) {
+            $name = strtolower($child->nodeName);
+            if (in_array($name, $drop, true)) continue;
+            if (in_array($name, $void, true)) {
+                $out .= "<$name>";
+            } elseif (in_array($name, $allowed, true)) {
+                $out .= "<$name>" . sanitizeChildren($child) . "</$name>";
+            } else {
+                // Tag non consentito ma innocuo (div, span, a, ...): mantiene solo il contenuto
+                $out .= sanitizeChildren($child);
+            }
+        }
+        // Commenti, processing instruction, ecc. vengono scartati
+    }
+    return $out;
+}
+
+// Aggiunge il ';' mancante alle entità incomplete (es. &egrave -> &egrave;)
+function fixEntities($text) {
+    return preg_replace('/&([a-zA-Z]+)(?![a-zA-Z0-9#;])/', '&$1;', $text ?? '');
 }
 
 // Router API
@@ -167,12 +266,12 @@ if (isset($_GET['api'])) {
                 $updatedCount = 0;
 
                 foreach ($stories as $story) {
-                    // Aggiunge il ';' mancante se l'entità è incompleta (es. &egrave -> &egrave;)
-                    $titleFixed = preg_replace('/&([a-zA-Z]+)(?![a-zA-Z0-9#;])/', '&$1;', $story['title']);
-                    $titleClean = html_entity_decode($titleFixed, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+                    // Titolo: testo semplice, le entità vengono decodificate in UTF-8 (in pagina è sempre mostrato con escape)
+                    $titleClean = html_entity_decode(fixEntities($story['title']), ENT_QUOTES | ENT_HTML5, 'UTF-8');
 
-                    $contentFixed = preg_replace('/&([a-zA-Z]+)(?![a-zA-Z0-9#;])/', '&$1;', $story['content']);
-                    $contentClean = html_entity_decode($contentFixed, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+                    // Contenuto: è HTML, quindi NON va decodificato (trasformerebbe "&lt;svg ...&gt;" in markup vero).
+                    // Il parser DOM decodifica già le entità nei nodi di testo e la sanitizzazione rimuove tag/attributi pericolosi.
+                    $contentClean = sanitizeStoryHtml(fixEntities($story['content']));
 
                     if ($titleClean !== $story['title'] || $contentClean !== $story['content']) {
                         $updateStmt->execute([$titleClean, $contentClean, $story['hash']]);
@@ -293,7 +392,12 @@ if (isset($_GET['api'])) {
                 break;
 
             case 'fetch_story':
-                $url = $_GET['url'];
+                $url = $_GET['url'] ?? '';
+                if (!isAllowedUrl($url)) {
+                    http_response_code(400);
+                    echo json_encode(['success' => false, 'error' => 'URL non consentito']);
+                    break;
+                }
                 $hash = md5($url);
 
                 $html = fetchHtml($url);
@@ -345,17 +449,19 @@ if (isset($_GET['api'])) {
                     }
                 }
 
+                $cleanContent = '';
                 if (!empty(trim($rawHtml))) {
-                    $cleanContent = preg_replace('/<a\b[^>]*>(.*?)<\/a>/is', '$1', $rawHtml);
-                    $cleanContent = preg_replace('/<img\b[^>]*>/i', '', $cleanContent);
-                    $cleanContent = stripElementsByClass($cleanContent, 'milu-related');
-                } else {
+                    // Rimuove il blocco "racconti correlati", poi tiene solo la formattazione innocua
+                    // (link e immagini vengono eliminati dalla sanitizzazione)
+                    $cleanContent = stripElementsByClass(fixEntities($rawHtml), 'milu-related');
+                    $cleanContent = sanitizeStoryHtml($cleanContent);
+                }
+                if (trim(strip_tags($cleanContent)) === '') {
                     $cleanContent = "Contenuto non trovato.";
                 }
 
-                // Normalizza entità senza ';' e decodifica in UTF-8 reale
-                $title = html_entity_decode(preg_replace('/&([a-zA-Z]+)(?![a-zA-Z0-9#;])/', '&$1;', $title), ENT_QUOTES | ENT_HTML5, 'UTF-8');
-                $cleanContent = html_entity_decode(preg_replace('/&([a-zA-Z]+)(?![a-zA-Z0-9#;])/', '&$1;', $cleanContent), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+                // Titolo: normalizza entità senza ';' e decodifica in UTF-8 reale (testo semplice)
+                $title = html_entity_decode(fixEntities($title), ENT_QUOTES | ENT_HTML5, 'UTF-8');
 
                 $stmt = $pdo->prepare("
                     INSERT INTO stories (hash, title, author, pub_date, content, url) 
@@ -408,9 +514,23 @@ if (isset($_GET['api'])) {
                     $params[':author'] = $authorFilter;
                 }
 
+                // Cronologia: mostra solo i racconti già visualizzati
+                if ($sort === 'viewed_desc') {
+                    $whereClauses[] = "v.last_viewed IS NOT NULL";
+                }
+
                 $whereSql = count($whereClauses) > 0 ? "WHERE " . implode(" AND ", $whereClauses) : "";
 
+                // Unisce a ogni racconto l'ultima visualizzazione e il numero di letture
+                $fromSql = "FROM stories s LEFT JOIN (
+                    SELECT hash AS v_hash, MAX(viewed_at) AS last_viewed, COUNT(*) AS view_count
+                    FROM story_views GROUP BY hash
+                ) v ON v.v_hash = s.hash";
+
                 switch ($sort) {
+                    case 'viewed_desc':
+                        $orderSql = "ORDER BY v.last_viewed DESC";
+                        break;
                     case 'date_asc':
                         $orderSql = "ORDER BY pub_date ASC";
                         break;
@@ -436,18 +556,22 @@ if (isset($_GET['api'])) {
                 $totalCount = (int)$pdo->query("SELECT COUNT(*) FROM stories")->fetchColumn();
 
                 // Conteggio storie filtrate
-                $stmtCount = $pdo->prepare("SELECT COUNT(*) FROM stories $whereSql");
+                $stmtCount = $pdo->prepare("SELECT COUNT(*) $fromSql $whereSql");
                 $stmtCount->execute($params);
                 $filteredCount = (int)$stmtCount->fetchColumn();
 
-                $sql = "SELECT hash, title, author, pub_date, rating, content FROM stories $whereSql $orderSql LIMIT $limit OFFSET $offset";
+                $sql = "SELECT s.hash, s.title, s.author, s.pub_date, s.rating, s.content, v.last_viewed, COALESCE(v.view_count, 0) AS view_count
+                        $fromSql $whereSql $orderSql LIMIT $limit OFFSET $offset";
                 $stmt = $pdo->prepare($sql);
                 $stmt->execute($params);
 
                 $stories = $stmt->fetchAll(PDO::FETCH_ASSOC);
                 foreach ($stories as &$story) {
-                    $story['excerpt'] = mb_substr(trim(strip_tags($story['content'])), 0, 200);
+                    // Sanitizza anche in uscita: protegge dai contenuti già salvati prima dell'introduzione del filtro
+                    $story['content'] = sanitizeStoryHtml($story['content']);
+                    $story['excerpt'] = mb_substr(trim(html_entity_decode(strip_tags($story['content']), ENT_QUOTES | ENT_HTML5, 'UTF-8')), 0, 200);
                 }
+                unset($story);
 
                 echo json_encode([
                         'stories' => $stories,
@@ -462,6 +586,21 @@ if (isset($_GET['api'])) {
                 $stmt = $pdo->prepare("UPDATE stories SET rating = ? WHERE hash = ?");
                 $stmt->execute([$rating, $hash]);
                 echo json_encode(['success' => true, 'rating' => $rating]);
+                break;
+
+            case 'view':
+                // Registra una visualizzazione (solo per racconti esistenti)
+                $hash = (string)($_GET['hash'] ?? '');
+                $stmt = $pdo->prepare("INSERT INTO story_views (hash) SELECT hash FROM stories WHERE hash = ?");
+                $stmt->execute([$hash]);
+                $row = $pdo->prepare("SELECT MAX(viewed_at) AS last_viewed, COUNT(*) AS view_count FROM story_views WHERE hash = ?");
+                $row->execute([$hash]);
+                echo json_encode(['success' => $stmt->rowCount() > 0] + $row->fetch(PDO::FETCH_ASSOC));
+                break;
+
+            case 'clear_history':
+                $deleted = $pdo->exec("DELETE FROM story_views");
+                echo json_encode(['success' => true, 'deleted' => $deleted]);
                 break;
         }
     } catch (Exception $e) {
@@ -532,6 +671,8 @@ if (isset($_GET['api'])) {
         .card:hover { transform: translateY(-5px); }
         .card-title { font-size: 16px; font-weight: bold; margin-bottom: 5px; color: var(--primary); }
         .card-meta { font-size: 12px; color: var(--secondary); margin-bottom: 10px; }
+        .card-viewed { font-size: 11px; color: var(--secondary); margin-top: 8px; font-style: italic; }
+        #btnHistory.active { background: var(--primary); color: white; border-color: var(--primary); }
         .card-excerpt { font-size: 14px; flex-grow: 1; line-height: 1.4; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; }
 
         /* Sistema Stelle con Hover Dinamico */
@@ -591,7 +732,10 @@ if (isset($_GET['api'])) {
                 <option value="title_asc">🔼️ Titolo (A - Z)</option>
                 <option value="title_desc">🔽 Titolo (Z - A)</option>
                 <option value="rating_desc">⭐ Voto più alto</option>
+                <option value="viewed_desc">🕘 Visti di recente</option>
             </select>
+            <button id="btnHistory" type="button" title="Cronologia delle visualizzazioni">🕘 Cronologia</button>
+            <button id="btnClearHistory" type="button" title="Cancella la cronologia delle visualizzazioni" style="display:none;">🗑️ Svuota</button>
             <button id="btnSync" class="primary">Avvia Download</button>
         </div>
     </div>
@@ -727,9 +871,57 @@ if (isset($_GET['api'])) {
         return el;
     }
 
-    document.getElementById('sortSelect').addEventListener('change', reloadGrid);
+    const sortSelect = document.getElementById('sortSelect');
+    const btnHistory = document.getElementById('btnHistory');
+    const btnClearHistory = document.getElementById('btnClearHistory');
+    let sortBeforeHistory = 'date_desc';
+
+    sortSelect.addEventListener('change', reloadGrid);
+
+    // Il pulsante Cronologia alterna la vista "Visti di recente" e l'ordinamento precedente
+    btnHistory.addEventListener('click', () => {
+        if (sortSelect.value === 'viewed_desc') {
+            sortSelect.value = sortBeforeHistory;
+        } else {
+            sortBeforeHistory = sortSelect.value;
+            sortSelect.value = 'viewed_desc';
+        }
+        reloadGrid();
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+
+    btnClearHistory.addEventListener('click', async () => {
+        if (!confirm('Cancellare tutta la cronologia delle visualizzazioni?')) return;
+        try {
+            await fetch('?api=clear_history');
+        } catch (e) {
+            console.error('Errore durante la cancellazione della cronologia:', e);
+        }
+        reloadGrid();
+    });
+
+    function updateHistoryUI() {
+        const inHistory = sortSelect.value === 'viewed_desc';
+        btnHistory.classList.toggle('active', inHistory);
+        btnClearHistory.style.display = inHistory ? 'inline-block' : 'none';
+    }
+
+    // Formatta la data/ora UTC della cronologia ("YYYY-MM-DD HH:MM:SS") nell'ora locale
+    function formatViewedAt(val) {
+        if (!val) return '';
+        const d = new Date(val.replace(' ', 'T') + 'Z');
+        if (isNaN(d)) return val;
+        return d.toLocaleString('it-IT', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+    }
+
+    function viewedText(story) {
+        if (!story.last_viewed) return '';
+        const n = parseInt(story.view_count) || 1;
+        return `👁️ Visto il ${formatViewedAt(story.last_viewed)}` + (n > 1 ? ` (${n} volte)` : '');
+    }
 
     function reloadGrid() {
+        updateHistoryUI();
         document.getElementById('storyGrid').innerHTML = '';
         document.getElementById('scrollSentinel').innerHTML = '<div class="spinner" title="Caricamento..."></div>';
         offset = 0;
@@ -847,6 +1039,7 @@ if (isset($_GET['api'])) {
                     <div class="card-meta">Di <span class="author-slot"></span> - ${escapeHtml(formatDate(story.pub_date) || 'Data sconosciuta')}</div>
                     <div class="card-excerpt">${escapeHtml(story.excerpt)}...</div>
                     ${renderRatingHtml(story.hash, parseInt(story.rating) || 0)}
+                    <div class="card-viewed">${escapeHtml(viewedText(story))}</div>
                 `;
                 card.querySelector('.author-slot').replaceWith(createAuthorLink(story.author));
                 grid.appendChild(card);
@@ -855,9 +1048,10 @@ if (isset($_GET['api'])) {
             offset += stories.length;
 
             if (!hasMore) {
-                sentinel.innerText = grid.children.length === 0
-                    ? 'Nessun racconto presente nel database. Clicca su "Avvia Download".'
-                    : 'Nessun altro racconto.';
+                let emptyMsg = 'Nessun racconto presente nel database. Clicca su "Avvia Download".';
+                if (sort === 'viewed_desc') emptyMsg = 'Nessun racconto nella cronologia.';
+                else if (keywords.length > 0 || authorFilter) emptyMsg = 'Nessun racconto corrisponde ai filtri.';
+                sentinel.innerText = grid.children.length === 0 ? emptyMsg : 'Nessun altro racconto.';
             } else {
                 sentinel.innerHTML = '<div class="spinner" title="Caricamento..."></div>';
             }
@@ -901,6 +1095,25 @@ if (isset($_GET['api'])) {
         document.getElementById('modalBody').innerHTML = story.content;
         document.getElementById('readerModal').style.display = 'block';
         document.body.style.overflow = 'hidden';
+        recordView(story.hash);
+    }
+
+    // Salva la visualizzazione nella cronologia e aggiorna l'indicazione sulle schede
+    async function recordView(hash) {
+        try {
+            const res = await fetch(`?api=view&hash=${encodeURIComponent(hash)}`);
+            const data = await res.json();
+            if (!data.success) return;
+            document.querySelectorAll('.card').forEach(card => {
+                if (card._storyData && card._storyData.hash === hash) {
+                    card._storyData.last_viewed = data.last_viewed;
+                    card._storyData.view_count = data.view_count;
+                    card.querySelector('.card-viewed').textContent = viewedText(card._storyData);
+                }
+            });
+        } catch (e) {
+            console.error('Errore durante il salvataggio della visualizzazione:', e);
+        }
     }
 
     function closeModal() {

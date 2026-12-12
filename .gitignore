@@ -1,3 +1,4 @@
 .vscode/sftp.json
 racconti.sqlite
 racconti.sqlite-*
+config.php
