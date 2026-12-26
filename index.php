@@ -373,6 +373,9 @@ if (isset($_GET['api'])) {
 
                 $nodes = $xpath->query('//article//div[contains(@class, "post-header")]//h3[contains(@class, "title")]/a | //article//h3/a | //article//h2/a');
                 $urls = [];
+                // true se nella pagina c'è almeno un racconto già scaricato correttamente:
+                // il client usa questa informazione per fermare il download incrementale
+                $foundExisting = false;
 
                 // Seleziona i link non ancora presenti o con contenuto fallito
                 $stmt = $pdo->prepare("SELECT content FROM stories WHERE hash = ?");
@@ -385,10 +388,15 @@ if (isset($_GET['api'])) {
                         $row = $stmt->fetch(PDO::FETCH_ASSOC);
                         if (!$row || $row['content'] === 'Contenuto non trovato.' || empty($row['content'])) {
                             $urls[] = $storyUrl;
+                        } else {
+                            $foundExisting = true;
                         }
                     }
                 }
-                echo json_encode(['urls' => array_values(array_unique($urls))]);
+                echo json_encode([
+                    'urls' => array_values(array_unique($urls)),
+                    'found_existing' => $foundExisting,
+                ]);
                 break;
 
             case 'fetch_story':
@@ -736,6 +744,9 @@ if (isset($_GET['api'])) {
             </select>
             <button id="btnHistory" type="button" title="Cronologia delle visualizzazioni">🕘 Cronologia</button>
             <button id="btnClearHistory" type="button" title="Cancella la cronologia delle visualizzazioni" style="display:none;">🗑️ Svuota</button>
+            <label title="Analizza tutte le pagine invece di fermarsi al primo racconto già scaricato (utile dopo un download interrotto)" style="display:inline-flex; align-items:center; gap:4px; cursor:pointer;">
+                <input type="checkbox" id="chkFullSync"> Completo
+            </label>
             <button id="btnSync" class="primary">Avvia Download</button>
         </div>
     </div>
@@ -1162,14 +1173,21 @@ if (isset($_GET['api'])) {
 
     let isSyncing = false;
     let abortController = null;
-    let pageQueue = [];
     let storyQueue = [];
 
     let maxPages = 0;
+    let nextPage = 1;
     let pagesProcessed = 0;
+    let pagesDone = false;       // true quando non ci sono più pagine da analizzare
+    let stoppedEarly = false;    // true se il download incrementale si è fermato su racconti già presenti
+    let fullSync = false;
     let storiesDownloaded = 0;
 
+    const PAGE_WORKERS_FULL = 3; // in modalità completa le pagine si analizzano in parallelo
+    const STORY_WORKERS = 5;
+
     const btnSync = document.getElementById('btnSync');
+    const chkFullSync = document.getElementById('chkFullSync');
     const progressContainer = document.getElementById('progressContainer');
     const progressBar = document.getElementById('progressBar');
 
@@ -1183,10 +1201,15 @@ if (isset($_GET['api'])) {
 
     window.addEventListener('beforeunload', () => { if(isSyncing) stopSync(); });
 
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+
     function updateProgressUI() {
-        document.getElementById('pageProgressText').innerText = `Pagine analizzate: ${pagesProcessed} / ${maxPages}`;
+        let pageText = `Pagine analizzate: ${pagesProcessed} / ${maxPages}`;
+        if (stoppedEarly) pageText = `Pagine analizzate: ${pagesProcessed} (raggiunti i racconti già scaricati)`;
+        document.getElementById('pageProgressText').innerText = pageText;
         document.getElementById('storyProgressText').innerText = `Racconti scaricati (nuovi/aggiornati): ${storiesDownloaded}`;
-        const pct = maxPages > 0 ? Math.min(100, (pagesProcessed / maxPages) * 100) : 0;
+        let pct = maxPages > 0 ? Math.min(100, (pagesProcessed / maxPages) * 100) : 0;
+        if (pagesDone && storyQueue.length === 0) pct = 100;
         progressBar.style.width = pct + '%';
     }
 
@@ -1196,41 +1219,50 @@ if (isset($_GET['api'])) {
         btnSync.innerText = 'Avvia Download';
         btnSync.classList.remove('danger');
         btnSync.classList.add('primary');
+        chkFullSync.disabled = false;
         fetchDbCount(); // Aggiorna il contatore finale a fine download/interruzione
     }
 
     async function startSync() {
         isSyncing = true;
         abortController = new AbortController();
-        pageQueue = [];
         storyQueue = [];
+        nextPage = 1;
         pagesProcessed = 0;
+        pagesDone = false;
+        stoppedEarly = false;
         storiesDownloaded = 0;
+        fullSync = chkFullSync.checked;
 
         btnSync.innerText = 'Interrompi Download';
         btnSync.classList.remove('primary');
         btnSync.classList.add('danger');
+        chkFullSync.disabled = true;
         progressContainer.style.display = 'block';
 
         try {
             const resPage = await fetch('?api=get_max_pages', { signal: abortController.signal });
             const dataPage = await resPage.json();
             maxPages = dataPage.max_pages;
-
-            for (let i = 1; i <= maxPages; i++) {
-                pageQueue.push(i);
-            }
             updateProgressUI();
 
-            const workers = [];
-            for(let i=0; i<6; i++) {
-                workers.push(syncWorker());
-            }
+            // Modalità incrementale: le pagine (dalla più recente) si analizzano una alla volta,
+            // così ci si può fermare appena si incontra un racconto già scaricato.
+            const pageWorkerCount = fullSync ? PAGE_WORKERS_FULL : 1;
+            const pageWorkers = [];
+            for (let i = 0; i < pageWorkerCount; i++) pageWorkers.push(pageWorker());
+            const pagesFinished = Promise.all(pageWorkers).then(() => { pagesDone = true; updateProgressUI(); });
 
-            await Promise.all(workers);
+            const storyWorkers = [];
+            for (let i = 0; i < STORY_WORKERS; i++) storyWorkers.push(storyWorker());
+
+            await Promise.all([pagesFinished, ...storyWorkers]);
 
             if (isSyncing) {
-                alert("Download e aggiornamento completati!");
+                const msg = storiesDownloaded > 0
+                    ? `Download completato: ${storiesDownloaded} racconti nuovi o aggiornati.`
+                    : 'Nessun nuovo racconto da scaricare.';
+                alert(msg);
                 await fetchDbCount();
                 reloadGrid();
                 stopSync();
@@ -1242,39 +1274,41 @@ if (isset($_GET['api'])) {
         }
     }
 
-    async function syncWorker() {
-        if (!isSyncing) return;
-
-        try {
-            if (storyQueue.length > 0) {
-                const url = storyQueue.shift();
-                const res = await fetch(`?api=fetch_story&url=${encodeURIComponent(url)}`, { signal: abortController.signal });
-                const json = await res.json();
-                if (json.success) storiesDownloaded++;
-                updateProgressUI();
-            }
-            else if (pageQueue.length > 0) {
-                const p = pageQueue.shift();
+    async function pageWorker() {
+        while (isSyncing && !stoppedEarly && nextPage <= maxPages) {
+            const p = nextPage++;
+            try {
                 const res = await fetch(`?api=fetch_page&p=${p}`, { signal: abortController.signal });
                 const json = await res.json();
-                if (json.urls) {
-                    storyQueue.push(...json.urls);
-                }
+                if (json.urls) storyQueue.push(...json.urls);
                 pagesProcessed++;
+                if (!fullSync && json.found_existing) stoppedEarly = true;
                 updateProgressUI();
+            } catch (e) {
+                if (e.name === 'AbortError') return;
+                console.error(`Errore nell'analisi della pagina ${p}:`, e);
             }
-            else if (pagesProcessed < maxPages) {
-                await new Promise(r => setTimeout(r, 500));
-            }
-            else {
-                return;
-            }
-        } catch(e) {
-            if (e.name !== 'AbortError') console.error("Worker error:", e);
         }
+    }
 
-        if (isSyncing && (pageQueue.length > 0 || storyQueue.length > 0 || pagesProcessed < maxPages)) {
-            await syncWorker();
+    async function storyWorker() {
+        while (isSyncing) {
+            if (storyQueue.length > 0) {
+                const url = storyQueue.shift();
+                try {
+                    const res = await fetch(`?api=fetch_story&url=${encodeURIComponent(url)}`, { signal: abortController.signal });
+                    const json = await res.json();
+                    if (json.success) storiesDownloaded++;
+                } catch (e) {
+                    if (e.name === 'AbortError') return;
+                    console.error('Errore nel download del racconto:', e);
+                }
+                updateProgressUI();
+            } else if (pagesDone) {
+                return;
+            } else {
+                await sleep(300);
+            }
         }
     }
 
