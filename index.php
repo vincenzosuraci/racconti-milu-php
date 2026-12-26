@@ -245,9 +245,34 @@ function sanitizeChildren(DOMNode $node) {
     return $out;
 }
 
-// Aggiunge il ';' mancante alle entità incomplete (es. &egrave -> &egrave;)
+// true se $name è il nome di un'entità HTML valida (es. "egrave", non "Valy")
+function isHtmlEntityName($name) {
+    return html_entity_decode("&$name;", ENT_QUOTES | ENT_HTML5, 'UTF-8') !== "&$name;";
+}
+
+// Ripara le entità HTML scritte male nei testi del sito sorgente:
+// - "&egrave" senza ';', anche attaccata alla parola dopo ("&egravene")  -> "&egrave;"
+// - entità già ridotte a testo dal parser DOM ("&amp;egrave", "&amp;egrave;") -> "&egrave;"
+// - ';' aggiunto per errore a nomi che non sono entità ("Andre&Valy;", "T&D;") -> tolto
 function fixEntities($text) {
-    return preg_replace('/&([a-zA-Z]+)(?![a-zA-Z0-9#;])/', '&$1;', $text ?? '');
+    $text = $text ?? '';
+    // Entità comuni nei racconti in italiano: riconosciute anche se seguite direttamente da lettere
+    static $common = 'agrave|aacute|egrave|eacute|igrave|iacute|ograve|oacute|ugrave|uacute|'
+                   . 'Agrave|Aacute|Egrave|Eacute|Igrave|Iacute|Ograve|Oacute|Ugrave|Uacute|'
+                   . 'laquo|raquo|lsquo|rsquo|ldquo|rdquo|hellip|ndash|mdash|nbsp|quot|lt|gt';
+
+    $text = preg_replace("/&(?:amp;)?($common)(?!;)/", '&$1;', $text);
+    $text = preg_replace("/&amp;($common);/", '&$1;', $text);
+
+    // Altre entità senza ';' (solo se il nome è un'entità valida)
+    $text = preg_replace_callback('/&([a-zA-Z][a-zA-Z0-9]*)(?![a-zA-Z0-9#;])/', function ($m) {
+        return isHtmlEntityName($m[1]) ? "&{$m[1]};" : $m[0];
+    }, $text);
+
+    // Toglie il ';' dai nomi che non sono entità
+    return preg_replace_callback('/&(amp;)?([a-zA-Z][a-zA-Z0-9]*);/', function ($m) {
+        return isHtmlEntityName($m[2]) ? $m[0] : "&{$m[1]}{$m[2]}";
+    }, $text);
 }
 
 // Router API
@@ -259,12 +284,15 @@ if (isset($_GET['api'])) {
         switch ($_GET['api']) {
 
             case 'fix_entities':
+                set_time_limit(600);
                 $stmt = $pdo->query("SELECT hash, title, content FROM stories");
                 $stories = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
                 $updateStmt = $pdo->prepare("UPDATE stories SET title = ?, content = ? WHERE hash = ?");
                 $updatedCount = 0;
 
+                // Un'unica transazione: con SQLite migliaia di UPDATE separati sarebbero molto lenti
+                $pdo->beginTransaction();
                 foreach ($stories as $story) {
                     // Titolo: testo semplice, le entità vengono decodificate in UTF-8 (in pagina è sempre mostrato con escape)
                     $titleClean = html_entity_decode(fixEntities($story['title']), ENT_QUOTES | ENT_HTML5, 'UTF-8');
@@ -278,6 +306,7 @@ if (isset($_GET['api'])) {
                         $updatedCount++;
                     }
                 }
+                $pdo->commit();
 
                 echo json_encode(['success' => true, 'updated' => $updatedCount]);
                 break;
@@ -415,7 +444,8 @@ if (isset($_GET['api'])) {
                 }
 
                 $dom = new DOMDocument();
-                @$dom->loadHTML(mb_convert_encoding($html, 'HTML-ENTITIES', 'UTF-8'));
+                // Le entità vanno riparate prima del parsing: dopo, "&egrave" sarebbe già diventato testo
+                @$dom->loadHTML(mb_convert_encoding(fixEntities($html), 'HTML-ENTITIES', 'UTF-8'));
                 $xpath = new DOMXPath($dom);
 
                 // Estrazione Titolo
@@ -714,7 +744,16 @@ if (isset($_GET['api'])) {
         .loader { text-align: center; padding: 30px; color: var(--secondary); font-style: italic; min-height: 50px; display: flex; justify-content: center; align-items: center; }
         .spinner { width: 36px; height: 36px; border: 4px solid var(--border); border-top-color: var(--primary); border-radius: 50%; animation: spin 0.8s linear infinite; }
         @keyframes spin { to { transform: rotate(360deg); } }
+
+        /* Riepilogo del download (SweetAlert2), con i colori del tema */
+        .swal2-popup { background: var(--card-bg); color: var(--text-color); }
+        .swal2-title, .swal2-html-container { color: var(--text-color); }
+        .sync-stats { width: 100%; border-collapse: collapse; font-size: 15px; text-align: left; }
+        .sync-stats td { padding: 6px 4px; border-bottom: 1px solid var(--border); }
+        .sync-stats td:last-child { text-align: right; font-weight: bold; }
+        .sync-stats-note { margin-top: 12px; font-size: 13px; color: var(--secondary); }
     </style>
+    <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
 </head>
 <body>
 
@@ -1182,6 +1221,9 @@ if (isset($_GET['api'])) {
     let stoppedEarly = false;    // true se il download incrementale si è fermato su racconti già presenti
     let fullSync = false;
     let storiesDownloaded = 0;
+    let storiesFailed = 0;
+    let syncStartedAt = 0;
+    let dbCountBefore = null;
 
     const PAGE_WORKERS_FULL = 3; // in modalità completa le pagine si analizzano in parallelo
     const STORY_WORKERS = 5;
@@ -1220,7 +1262,64 @@ if (isset($_GET['api'])) {
         btnSync.classList.remove('danger');
         btnSync.classList.add('primary');
         chkFullSync.disabled = false;
+        progressContainer.style.display = 'none'; // la barra serve solo durante il download
         fetchDbCount(); // Aggiorna il contatore finale a fine download/interruzione
+    }
+
+    async function getDbTotal() {
+        try {
+            const res = await fetch('?api=get_count');
+            const data = await res.json();
+            return Number.isInteger(data.total) ? data.total : null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function formatDuration(ms) {
+        const sec = Math.round(ms / 1000);
+        if (sec < 60) return `${sec} s`;
+        return `${Math.floor(sec / 60)} min ${sec % 60} s`;
+    }
+
+    // Riepilogo finale del download in una finestra SweetAlert2 (se la libreria non è caricata, usa alert)
+    function showSyncSummary(dbCountAfter) {
+        const fmt = n => (n === null || n === undefined) ? '—' : n.toLocaleString('it-IT');
+        const pagesText = stoppedEarly
+            ? `${fmt(pagesProcessed)} su ${fmt(maxPages)}`
+            : `${fmt(pagesProcessed)} su ${fmt(maxPages)} (tutte)`;
+        const added = (dbCountBefore !== null && dbCountAfter !== null) ? dbCountAfter - dbCountBefore : null;
+
+        let note = '';
+        if (stoppedEarly) note = 'Analisi fermata alla prima pagina con racconti già scaricati.';
+        else if (fullSync) note = 'Analisi completa di tutte le pagine.';
+
+        const rows = [
+            ['Modalità', fullSync ? 'Completa' : 'Incrementale'],
+            ['Pagine analizzate', pagesText],
+            ['Racconti scaricati (nuovi/aggiornati)', fmt(storiesDownloaded)],
+            ['Download non riusciti', fmt(storiesFailed)],
+            ['Racconti aggiunti al database', fmt(added)],
+            ['Totale racconti nel database', fmt(dbCountAfter)],
+            ['Durata', formatDuration(Date.now() - syncStartedAt)],
+        ];
+
+        if (typeof Swal === 'undefined') {
+            alert(rows.map(r => `${r[0]}: ${r[1]}`).join('\n'));
+            return;
+        }
+
+        const esc = t => String(t).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#039;'}[c]));
+        Swal.fire({
+            icon: storiesFailed > 0 ? 'warning' : (storiesDownloaded > 0 ? 'success' : 'info'),
+            title: storiesDownloaded > 0 ? 'Download completato' : 'Nessun nuovo racconto',
+            html: '<table class="sync-stats">'
+                + rows.map(r => `<tr><td>${esc(r[0])}</td><td>${esc(r[1])}</td></tr>`).join('')
+                + '</table>'
+                + (note ? `<div class="sync-stats-note">${esc(note)}</div>` : ''),
+            confirmButtonText: 'OK',
+            confirmButtonColor: getComputedStyle(document.documentElement).getPropertyValue('--primary').trim() || '#d63384',
+        });
     }
 
     async function startSync() {
@@ -1232,6 +1331,8 @@ if (isset($_GET['api'])) {
         pagesDone = false;
         stoppedEarly = false;
         storiesDownloaded = 0;
+        storiesFailed = 0;
+        syncStartedAt = Date.now();
         fullSync = chkFullSync.checked;
 
         btnSync.innerText = 'Interrompi Download';
@@ -1241,6 +1342,7 @@ if (isset($_GET['api'])) {
         progressContainer.style.display = 'block';
 
         try {
+            dbCountBefore = await getDbTotal();
             const resPage = await fetch('?api=get_max_pages', { signal: abortController.signal });
             const dataPage = await resPage.json();
             maxPages = dataPage.max_pages;
@@ -1259,13 +1361,9 @@ if (isset($_GET['api'])) {
             await Promise.all([pagesFinished, ...storyWorkers]);
 
             if (isSyncing) {
-                const msg = storiesDownloaded > 0
-                    ? `Download completato: ${storiesDownloaded} racconti nuovi o aggiornati.`
-                    : 'Nessun nuovo racconto da scaricare.';
-                alert(msg);
-                await fetchDbCount();
-                reloadGrid();
                 stopSync();
+                showSyncSummary(await getDbTotal());
+                reloadGrid();
             }
 
         } catch (e) {
@@ -1299,8 +1397,10 @@ if (isset($_GET['api'])) {
                     const res = await fetch(`?api=fetch_story&url=${encodeURIComponent(url)}`, { signal: abortController.signal });
                     const json = await res.json();
                     if (json.success) storiesDownloaded++;
+                    else storiesFailed++;
                 } catch (e) {
                     if (e.name === 'AbortError') return;
+                    storiesFailed++;
                     console.error('Errore nel download del racconto:', e);
                 }
                 updateProgressUI();
